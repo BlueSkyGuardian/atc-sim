@@ -5,6 +5,7 @@ Without a Google client configured (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET), a 
 """
 from __future__ import annotations
 
+import logging
 import secrets
 import time
 from typing import Optional
@@ -18,6 +19,7 @@ from pydantic import BaseModel
 from . import config, db
 
 router = APIRouter()
+log = logging.getLogger("atcsim.auth")
 _ser = URLSafeTimedSerializer(config.SECRET_KEY, salt="atcsim-session")
 COOKIE = "atc_session"
 MAX_AGE = 14 * 24 * 3600
@@ -85,31 +87,51 @@ def login(request: Request, next: str = "/"):
     return r
 
 
+def _failed(msg: str) -> RedirectResponse:
+    """Back to the sign-in page with the reason shown (never a bare 500)."""
+    r = RedirectResponse("/login?" + urlencode({"error": msg[:300]}), status_code=303)
+    r.delete_cookie("oauth_state")
+    return r
+
+
 @router.get("/auth/callback")
 def callback(request: Request, code: str = "", state: str = "", error: str = ""):
-    import httpx
     if error:
-        return RedirectResponse(f"/login?error={error}", status_code=303)
+        return _failed(error)
     try:
         st = _ser.loads(request.cookies.get("oauth_state", ""), max_age=600)
-    except BadSignature:
-        raise HTTPException(400, "sign-in expired, try again")
-    if not state or not secrets.compare_digest(state, st["s"]):
-        raise HTTPException(400, "bad sign-in state")
-    tok = httpx.post("https://oauth2.googleapis.com/token", timeout=15, data={
-        "code": code, "client_id": config.GOOGLE_CLIENT_ID, "client_secret": config.GOOGLE_CLIENT_SECRET,
-        "redirect_uri": _base(request) + "/auth/callback", "grant_type": "authorization_code"})
-    if tok.status_code != 200:
-        raise HTTPException(400, f"Google token exchange failed: {tok.text[:200]}")
-    info = httpx.get("https://openidconnect.googleapis.com/v1/userinfo", timeout=15,
-                     headers={"Authorization": f"Bearer {tok.json()['access_token']}"}).json()
+    except BadSignature:                    # no state cookie or older than 10 minutes (a sign-in tab left open)
+        return _failed("the sign-in took too long or was started elsewhere, please try again")
+    if not state or not secrets.compare_digest(state, str(st.get("s", ""))):
+        return _failed("bad sign-in state, please try again")
+    try:
+        return _finish(request, code, st)
+    except Exception as e:                  # noqa: BLE001 - logged with its traceback, shown on the sign-in page
+        log.exception("Google sign-in failed")
+        return _failed(f"server error ({type(e).__name__}: {e})")
+
+
+def _finish(request: Request, code: str, st: dict):
+    import httpx
+    try:
+        tok = httpx.post("https://oauth2.googleapis.com/token", timeout=15, data={
+            "code": code, "client_id": config.GOOGLE_CLIENT_ID, "client_secret": config.GOOGLE_CLIENT_SECRET,
+            "redirect_uri": _base(request) + "/auth/callback", "grant_type": "authorization_code"})
+        if tok.status_code != 200:
+            log.warning("Google token exchange failed: %s %s", tok.status_code, tok.text[:300])
+            return _failed(f"Google token exchange failed ({tok.status_code}): {tok.text[:200]}")
+        info = httpx.get("https://openidconnect.googleapis.com/v1/userinfo", timeout=15,
+                         headers={"Authorization": f"Bearer {tok.json()['access_token']}"}).json()
+    except httpx.HTTPError as e:
+        log.exception("Google unreachable during sign-in")
+        return _failed(f"the server could not reach Google ({type(e).__name__})")
     if not info.get("email") or not info.get("email_verified"):
-        raise HTTPException(403, "Google account email not verified")
+        return _failed("Google account email not verified")
     before = db.user_by_email(info["email"].strip().lower())
     u = db.upsert_login(info["email"], info.get("sub", ""), info.get("given_name", ""), info.get("family_name", ""))
     _welcome(before, u, request)
     if not u["active"]:
-        return RedirectResponse("/login?error=account%20disabled", status_code=303)
+        return _failed("account disabled")
     r = _login_response(u, st.get("next", "/"))
     r.delete_cookie("oauth_state")
     return r
