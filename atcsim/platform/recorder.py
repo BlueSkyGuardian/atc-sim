@@ -38,6 +38,27 @@ REC_DIR = os.path.join(config.DATA_DIR, "recordings")
 os.makedirs(REC_DIR, exist_ok=True)
 RATE = 16000
 FPS = 2
+# A recording's data is read whole to render it, about ten times its size in memory: past this size (an exercise
+# left running for days) the capture stops, and a bigger one is never rendered (it would fill the server's memory).
+MAX_REC_MB = float(os.environ.get("ATC_MAX_RECORDING_MB", "300"))
+
+
+def _data_mb(eid: str) -> float:
+    """The size of what is read to render a recording (MB)."""
+    d = folder(eid)
+    return sum(os.path.getsize(os.path.join(d, n)) for n in ("frames.jsonl", "ui.jsonl", "events.jsonl", "weather.jsonl")
+               if os.path.exists(os.path.join(d, n))) / 1e6
+
+
+def _free_mb() -> float:
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    return float("inf")
 VW, VH = 1280, 720
 _HDR = struct.Struct("<dBHI")
 
@@ -85,7 +106,13 @@ class Capture:
 
     def _run(self) -> None:
         last_wx_t, nwx = -1e9, 0
+        n = 0
         while not self.stop.wait(1.0):
+            n += 1
+            if n % 60 == 0 and _data_mb(self.eid) > MAX_REC_MB:
+                self.event({"type": "recorder_limit", "wall": time.time(),
+                            "error": f"recording stopped at {MAX_REC_MB:.0f} MB (ATC_MAX_RECORDING_MB)"})
+                return                                   # the exercise goes on; only its recording stops
             try:
                 with self.s.lock:
                     w, wall = self.s.world, time.time()
@@ -598,6 +625,12 @@ def render_job(rid: int, eid: str, user_id=None) -> None:
 
 
 def _render_job(rid: int, eid: str, user_id=None) -> None:
+    mb = _data_mb(eid)
+    budget = min(MAX_REC_MB * 1.2, _free_mb() / 12.0)    # read whole: about ten times its size in memory
+    if mb > budget:
+        db.x("UPDATE recordings SET status='failed', info=? WHERE id=?",
+             (f"too large to render on this server ({mb:.0f} MB of data, {budget:.0f} MB at most now)", rid))
+        return
     try:
         if user_id is not None or _has_ui(eid):
             from .atcview import render_controller
