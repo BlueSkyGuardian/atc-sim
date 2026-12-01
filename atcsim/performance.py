@@ -377,14 +377,20 @@ def _tas_for(mode: str, value: float, alt_ft: float, dT: float) -> float:
     return atm.cas_to_tas(value * atm.KT, h, dT) / atm.KT
 
 
-@lru_cache(maxsize=None)
 def get(icao: str, dT: float = 0.0) -> TypePerformance:
-    icao = icao.upper()
+    """The type's performance at a temperature deviation, rounded to 0.1 C BEFORE the cache: a live weather's dT
+    drifts by tiny fractions at every update, and keyed on the raw value it made a new model (OpenAP's files read
+    again) for every aircraft at every update - an unbounded cache that filled the server's memory."""
+    return _get(icao.upper(), round(float(dT or 0.0), 1))
+
+
+@lru_cache(maxsize=4096)
+def _get(icao: str, dT: float) -> TypePerformance:
     if icao not in SUPPORTED:
         raise KeyError(f"unknown aircraft type {icao}; supported: {', '.join(SUPPORTED)}")
     if icao in MILITARY:
-        return ParametricPerformance(icao, round(float(dT), 1))
-    return TypePerformance(icao, round(float(dT), 1))
+        return ParametricPerformance(icao, dT)
+    return TypePerformance(icao, dT)
 
 
 def catalogue(dT: float = 0.0) -> List[dict]:
